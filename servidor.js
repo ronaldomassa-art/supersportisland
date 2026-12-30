@@ -15,19 +15,21 @@ const SEG = {
 };
 const nega = (status, txt) => new Response(txt, { status, headers: { ...SEG, 'Content-Type': 'text/plain; charset=utf-8' } });
 
-/* freio contra quem tenta adivinhar códigos: 60 tentativas por minuto por endereço */
+/* freio contra quem tenta adivinhar códigos de sala: 60 tentativas por minuto por endereço */
 const tent = new Map();
-const freio = ip => {
+const freio = (ip, max) => {
   const t = Date.now(); if (tent.size > 5000) tent.clear();
   const q = tent.get(ip); if (!q || t - q.t > 60000) { tent.set(ip, { t, n: 1 }); return false }
-  return ++q.n > 60;
+  return ++q.n > max;
 };
-
 const resumo = async t => [...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(t))).slice(0, 12)].map(b => b.toString(16).padStart(2, '0')).join('');
-/* PERTO DE VOCÊ: junta quem sai para a internet pelo mesmo endereço, sem guardar o endereço.
-   Em IPv4 o mesmo endereço pode ser dividido por várias casas. Então o nome só passa
-   por aqui em IPv6, ou quando os DOIS aparelhos tocam em "Procurar" ao mesmo tempo. */
+
+/* QUEM DÁ PARA CHAMAR. Turma: quem tem a mesma chave secreta, que só passa entre aparelhos
+   que já estiveram na mesma sala. Perto: quem sai para a internet pelo mesmo endereço (aqui só
+   fica um resumo dele). Em IPv4 o endereço pode ser dividido por várias casas, então o nome
+   só passa quando os DOIS aparelhos tocam em "Procurar" ao mesmo tempo. */
 const vizinhos = async (req, u) => {
+  const t = u.searchParams.get('t'); if (t !== null) return /^[0-9a-f]{32}$/.test(t) ? ['w:' + await resumo('t:' + t), 1] : null;
   const v = u.searchParams.get('v') || ''; if (/^(\d{1,3}\.){3}\d{1,3}$/.test(v)) return ['w:' + await resumo('4:' + v), 0];
   const ip = req.headers.get('CF-Connecting-IP') || ''; if (!ip.includes(':')) return ['w:' + await resumo('4:' + ip), 0];
   const [a, b = ''] = ip.toLowerCase().split('::'), A = a.split(':'), B = b ? b.split(':') : [];
@@ -45,9 +47,10 @@ export default {
     // só a página deste mesmo site pode abrir a conexão
     let o = ''; try { o = new URL(req.headers.get('Origin') || '').host } catch { }
     if (o !== u.host) return nega(403, 'Origem não permitida');
-    if (freio(req.headers.get('CF-Connecting-IP') || '')) return nega(429, 'Muitas tentativas. Espere um minuto.');
+    const ip = req.headers.get('CF-Connecting-IP') || '';
+    if (perto ? freio('p' + ip, 240) : freio(ip, 60)) return nega(429, 'Muitas tentativas. Espere um minuto.');
     const s = u.searchParams.get('s') || ''; if (!/^[0-9a-f]{32}$/.test(s)) return nega(400, 'Pedido inválido');
-    let seguro = 0; if (perto) [m[1], seguro] = await vizinhos(req, u);
+    let seguro = 0; if (perto) { const v = await vizinhos(req, u); if (!v) return nega(400, 'Pedido inválido'); [m[1], seguro] = v }
     // o número de cada aparelho sai de um segredo dele: ninguém consegue se passar por outro
     const h = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(m[1] + s));
     const peer = [...new Uint8Array(h).slice(0, 8)].map(b => b.toString(16).padStart(2, '0')).join('');
@@ -92,22 +95,23 @@ export class Sala extends DurableObject {
     const t = Date.now(), f = this.f.get(w) || { t, n: MSG_POR_SEG * 2 };
     f.n = Math.min(MSG_POR_SEG * 2, f.n + (t - f.t) / 1000 * MSG_POR_SEG) - 1; f.t = t; this.f.set(w, f);
     if (f.n < 0 || typeof m !== 'string' || m.length > MAX_MSG) return w.close(4429, 'excesso');
-    let c, d; try { [c, d] = JSON.parse(m) } catch { return w.close(4400, 'inválido') }
+    let c, d, so; try { [c, d, so] = JSON.parse(m) } catch { return w.close(4400, 'inválido') }
     if ((c !== 0 && c !== 1) || !d || typeof d !== 'object' || Array.isArray(d)) return w.close(4400, 'inválido');
     if (a.z) {
       for (const k in d) if (k !== (c ? 'r' : 'w')) delete d[k];
-      if (c) {   // nome de quem está perto
+      if (c) {   // nome de quem dá para chamar
         if (JSON.stringify(d).length > 1600) return;
-        const s = JSON.stringify({ t: 'p', p: a.p, c, d }), ag = Date.now();
-        if (a.z === 1) { a.o = ag + 7000; w.serializeAttachment(a) } else { const q = this.d.get(a.p) || [{}, {}]; q[1] = d; this.d.set(a.p, q) }
-        for (const x of this.vivos()) if (x !== w && (a.z === 2 || (x.deserializeAttachment()?.o || 0) > ag)) this.manda(x, s);
+        const s = JSON.stringify({ t: 'p', p: a.p, c, d });
+        if (a.z === 1) { a.o = t + 7000; w.serializeAttachment(a) } else { const q = this.d.get(a.p) || [{}, {}]; q[1] = d; this.d.set(a.p, q) }
+        for (const x of this.vivos()) if (x !== w && (a.z === 2 || (x.deserializeAttachment()?.o || 0) > t)) this.manda(x, s);
         return;
       }
     }
-    if (!a.h) { delete d.h; delete d.s }   // só quem criou a sala comanda o jogo
+    if (!a.h) { delete d.h; delete d.s; delete d.tk }   // só quem criou a sala comanda o jogo
     const q = this.d.get(a.p) || [{}, {}]; q[c] = d; this.d.set(a.p, q);
-    const s = JSON.stringify({ t: 'p', p: a.p, c, d });
-    for (const x of this.vivos()) if (x !== w) this.manda(x, s);
+    // quem já está ligado direto não precisa receber por aqui
+    const S = c === 1 && Array.isArray(so) ? new Set(so.slice(0, MAX_APARELHOS)) : null, s = JSON.stringify({ t: 'p', p: a.p, c, d });
+    for (const x of this.vivos()) if (x !== w && (!S || S.has(x.deserializeAttachment()?.p))) this.manda(x, s);
   }
   webSocketClose(w) { try { w.close(1000) } catch { } this.saiu(w) }
   webSocketError(w) { this.saiu(w) }
