@@ -6,7 +6,7 @@
 import { DurableObject } from 'cloudflare:workers';
 
 const MAX_APARELHOS = 8;      // por sala
-const MAX_MSG = 9000;         // letras por mensagem
+const MAX_MSG = 16000;        // letras por mensagem
 const MSG_POR_SEG = 60;       // por aparelho (o jogo usa até 25)
 const SEG = {
   'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer', 'X-Frame-Options': 'DENY',
@@ -25,14 +25,15 @@ const freio = ip => {
 
 const resumo = async t => [...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(t))).slice(0, 12)].map(b => b.toString(16).padStart(2, '0')).join('');
 /* PERTO DE VOCÊ: junta quem sai para a internet pelo mesmo endereço, sem guardar o endereço.
-   Isso é só uma pista: o jogo só mostra um nome depois que os dois aparelhos se
-   ligam por dentro do Wi-Fi. O servidor nunca recebe os nomes. */
+   Em IPv4 o mesmo endereço pode ser dividido por várias casas. Então o nome só passa
+   por aqui em IPv6, ou quando os DOIS aparelhos tocam em "Procurar" ao mesmo tempo. */
 const vizinhos = async (req, u) => {
-  const v = u.searchParams.get('v') || ''; if (/^(\d{1,3}\.){3}\d{1,3}$/.test(v)) return 'w:' + await resumo('4:' + v);
-  const ip = req.headers.get('CF-Connecting-IP') || ''; if (!ip.includes(':')) return 'w:' + await resumo('4:' + ip);
+  const v = u.searchParams.get('v') || ''; if (/^(\d{1,3}\.){3}\d{1,3}$/.test(v)) return ['w:' + await resumo('4:' + v), 0];
+  const ip = req.headers.get('CF-Connecting-IP') || ''; if (!ip.includes(':')) return ['w:' + await resumo('4:' + ip), 0];
   const [a, b = ''] = ip.toLowerCase().split('::'), A = a.split(':'), B = b ? b.split(':') : [];
   const h = ip.includes('::') ? [...A, ...Array(Math.max(0, 8 - A.length - B.length)).fill('0'), ...B] : A;
-  return 'w:' + await resumo('6:' + h.slice(0, 4).map(x => parseInt(x || '0', 16).toString(16)).join(':'));
+  // em IPv6 cada casa tem o seu próprio bloco: quem está no mesmo bloco está na mesma rede
+  return ['w:' + await resumo('6:' + h.slice(0, 4).map(x => parseInt(x || '0', 16).toString(16)).join(':')), 1];
 };
 
 export default {
@@ -46,11 +47,11 @@ export default {
     if (o !== u.host) return nega(403, 'Origem não permitida');
     if (freio(req.headers.get('CF-Connecting-IP') || '')) return nega(429, 'Muitas tentativas. Espere um minuto.');
     const s = u.searchParams.get('s') || ''; if (!/^[0-9a-f]{32}$/.test(s)) return nega(400, 'Pedido inválido');
-    if (perto) m[1] = await vizinhos(req, u);
+    let seguro = 0; if (perto) [m[1], seguro] = await vizinhos(req, u);
     // o número de cada aparelho sai de um segredo dele: ninguém consegue se passar por outro
     const h = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(m[1] + s));
     const peer = [...new Uint8Array(h).slice(0, 8)].map(b => b.toString(16).padStart(2, '0')).join('');
-    return env.SALA.get(env.SALA.idFromName(m[1])).fetch(new Request(`https://sala/?p=${peer}&n=${u.searchParams.get('n') === '1' ? 1 : 0}${perto ? `&g=${m[1].slice(2)}&x=${u.searchParams.get('x') === m[1].slice(2) ? 1 : 0}` : ''}`, { headers: { Upgrade: 'websocket' } }));
+    return env.SALA.get(env.SALA.idFromName(m[1])).fetch(new Request(`https://sala/?p=${peer}&n=${u.searchParams.get('n') === '1' ? 1 : 0}${perto ? `&g=${m[1].slice(2)}&q=${seguro}&x=${u.searchParams.get('x') === m[1].slice(2) ? 1 : 0}` : ''}`, { headers: { Upgrade: 'websocket' } }));
   }
 };
 
@@ -66,17 +67,25 @@ export class Sala extends DurableObject {
   vivos() { return this.ctx.getWebSockets().filter(w => w.readyState === 1) }
   manda(w, o) { try { w.send(typeof o === 'string' ? o : JSON.stringify(o)) } catch { } }
   async fetch(req) {
-    const u = new URL(req.url), p = u.searchParams.get('p'), novo = u.searchParams.get('n') === '1', grupo = u.searchParams.get('g');
+    const u = new URL(req.url), p = u.searchParams.get('p'), novo = u.searchParams.get('n') === '1', grupo = u.searchParams.get('g'), seguro = u.searchParams.get('q') === '1', ponte = !grupo && this.env.TURN_KEY_ID && this.env.TURN_KEY_API_TOKEN;
     const [cli, srv] = Object.values(new WebSocketPair());
     const L = this.vivos().map(w => ({ w, ...w.deserializeAttachment() })), out = L.filter(q => q.p !== p), dono = out.find(q => q.h);
     const erro = grupo ? (u.searchParams.get('x') === '1' ? 4410 : out.length >= 16 ? 4413 : 0) : novo ? (dono ? 4409 : 0) : !dono ? 4404 : out.length >= MAX_APARELHOS ? 4413 : 0;
     if (erro) { srv.accept(); srv.close(erro, 'recusado'); return new Response(null, { status: 101, webSocket: cli }) }
-    this.ctx.acceptWebSocket(srv); srv.serializeAttachment({ p, h: novo && !grupo, z: !!grupo });
+    this.ctx.acceptWebSocket(srv); srv.serializeAttachment({ p, h: novo && !grupo, z: grupo ? seguro ? 2 : 1 : 0 });
     for (const q of L) if (q.p === p) try { q.w.close(4000, 'trocou') } catch { }
-    this.manda(srv, { t: 'oi', eu: p, g: grupo || undefined, l: out.map(q => [q.p, ...(this.d.get(q.p) || [{}, {}])]) });
+    this.manda(srv, { t: 'oi', eu: p, g: grupo || undefined, q: seguro ? 1 : undefined, pt: ponte ? 1 : undefined, l: out.map(q => [q.p, ...(this.d.get(q.p) || [{}, {}])]) });
+    if (ponte) this.ctx.waitUntil(this.ponte(srv));
     if (!this.d.has(p)) this.d.set(p, [{}, {}]);
     for (const q of out) this.manda(q.w, { t: 'e', p });
     return new Response(null, { status: 101, webSocket: cli });
+  }
+  /* PONTE: senha de uso curto para os aparelhos conversarem pelo ponto da Cloudflare mais perto */
+  async ponte(w) {
+    try {
+      if (!this.ice || Date.now() - this.ice.t > 3600e3) this.ice = { t: Date.now(), p: fetch(`https://rtc.live.cloudflare.com/v1/turn/keys/${encodeURIComponent(this.env.TURN_KEY_ID.trim())}/credentials/generate-ice-servers`, { method: 'POST', headers: { Authorization: 'Bearer ' + this.env.TURN_KEY_API_TOKEN.trim(), 'Content-Type': 'application/json' }, body: '{"ttl":21600}' }).then(r => { if (!r.ok) throw new Error('código ' + r.status); return r.json() }).then(j => j.iceServers) };
+      this.manda(w, { t: 'ice', l: await this.ice.p });
+    } catch (e) { this.ice = null; this.manda(w, { t: 'ice', l: null, e: String(e?.message || 'falha').slice(0, 30) }) }
   }
   webSocketMessage(w, m) {
     const a = w.deserializeAttachment(); if (!a) return;
@@ -85,7 +94,16 @@ export class Sala extends DurableObject {
     if (f.n < 0 || typeof m !== 'string' || m.length > MAX_MSG) return w.close(4429, 'excesso');
     let c, d; try { [c, d] = JSON.parse(m) } catch { return w.close(4400, 'inválido') }
     if ((c !== 0 && c !== 1) || !d || typeof d !== 'object' || Array.isArray(d)) return w.close(4400, 'inválido');
-    if (a.z) { if (c) return; for (const k in d) if (k !== 'w') delete d[k] }   // aqui só passa o convite técnico
+    if (a.z) {
+      for (const k in d) if (k !== (c ? 'r' : 'w')) delete d[k];
+      if (c) {   // nome de quem está perto
+        if (JSON.stringify(d).length > 1600) return;
+        const s = JSON.stringify({ t: 'p', p: a.p, c, d }), ag = Date.now();
+        if (a.z === 1) { a.o = ag + 7000; w.serializeAttachment(a) } else { const q = this.d.get(a.p) || [{}, {}]; q[1] = d; this.d.set(a.p, q) }
+        for (const x of this.vivos()) if (x !== w && (a.z === 2 || (x.deserializeAttachment()?.o || 0) > ag)) this.manda(x, s);
+        return;
+      }
+    }
     if (!a.h) { delete d.h; delete d.s }   // só quem criou a sala comanda o jogo
     const q = this.d.get(a.p) || [{}, {}]; q[c] = d; this.d.set(a.p, q);
     const s = JSON.stringify({ t: 'p', p: a.p, c, d });
