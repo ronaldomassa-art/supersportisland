@@ -23,9 +23,21 @@ const freio = ip => {
   return ++q.n > 60;
 };
 
+const resumo = async t => [...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(t))).slice(0, 12)].map(b => b.toString(16).padStart(2, '0')).join('');
+/* PERTO DE VOCÊ: junta quem sai para a internet pelo mesmo endereço, sem guardar o endereço.
+   Isso é só uma pista: o jogo só mostra um nome depois que os dois aparelhos se
+   ligam por dentro do Wi-Fi. O servidor nunca recebe os nomes. */
+const vizinhos = async (req, u) => {
+  const v = u.searchParams.get('v') || ''; if (/^(\d{1,3}\.){3}\d{1,3}$/.test(v)) return 'w:' + await resumo('4:' + v);
+  const ip = req.headers.get('CF-Connecting-IP') || ''; if (!ip.includes(':')) return 'w:' + await resumo('4:' + ip);
+  const [a, b = ''] = ip.toLowerCase().split('::'), A = a.split(':'), B = b ? b.split(':') : [];
+  const h = ip.includes('::') ? [...A, ...Array(Math.max(0, 8 - A.length - B.length)).fill('0'), ...B] : A;
+  return 'w:' + await resumo('6:' + h.slice(0, 4).map(x => parseInt(x || '0', 16).toString(16)).join(':'));
+};
+
 export default {
   async fetch(req, env) {
-    const u = new URL(req.url), m = /^\/sala\/(\d{6})$/.exec(u.pathname);
+    const u = new URL(req.url), perto = u.pathname === '/perto', m = perto ? ['', ''] : /^\/sala\/(\d{6})$/.exec(u.pathname);
     if (!m) return req.method === 'GET' && (req.headers.get('Accept') || '').includes('text/html')
       ? new Response(null, { status: 302, headers: { ...SEG, Location: '/' } }) : nega(404, 'Não encontrado');
     if (req.headers.get('Upgrade')?.toLowerCase() !== 'websocket') return nega(426, 'Só o jogo entra aqui');
@@ -34,10 +46,11 @@ export default {
     if (o !== u.host) return nega(403, 'Origem não permitida');
     if (freio(req.headers.get('CF-Connecting-IP') || '')) return nega(429, 'Muitas tentativas. Espere um minuto.');
     const s = u.searchParams.get('s') || ''; if (!/^[0-9a-f]{32}$/.test(s)) return nega(400, 'Pedido inválido');
+    if (perto) m[1] = await vizinhos(req, u);
     // o número de cada aparelho sai de um segredo dele: ninguém consegue se passar por outro
     const h = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(m[1] + s));
     const peer = [...new Uint8Array(h).slice(0, 8)].map(b => b.toString(16).padStart(2, '0')).join('');
-    return env.SALA.get(env.SALA.idFromName(m[1])).fetch(new Request(`https://sala/?p=${peer}&n=${u.searchParams.get('n') === '1' ? 1 : 0}`, { headers: { Upgrade: 'websocket' } }));
+    return env.SALA.get(env.SALA.idFromName(m[1])).fetch(new Request(`https://sala/?p=${peer}&n=${u.searchParams.get('n') === '1' ? 1 : 0}${perto ? `&g=${m[1].slice(2)}&x=${u.searchParams.get('x') === m[1].slice(2) ? 1 : 0}` : ''}`, { headers: { Upgrade: 'websocket' } }));
   }
 };
 
@@ -53,14 +66,14 @@ export class Sala extends DurableObject {
   vivos() { return this.ctx.getWebSockets().filter(w => w.readyState === 1) }
   manda(w, o) { try { w.send(typeof o === 'string' ? o : JSON.stringify(o)) } catch { } }
   async fetch(req) {
-    const u = new URL(req.url), p = u.searchParams.get('p'), novo = u.searchParams.get('n') === '1';
+    const u = new URL(req.url), p = u.searchParams.get('p'), novo = u.searchParams.get('n') === '1', grupo = u.searchParams.get('g');
     const [cli, srv] = Object.values(new WebSocketPair());
     const L = this.vivos().map(w => ({ w, ...w.deserializeAttachment() })), out = L.filter(q => q.p !== p), dono = out.find(q => q.h);
-    const erro = novo ? (dono ? 4409 : 0) : !dono ? 4404 : out.length >= MAX_APARELHOS ? 4413 : 0;
+    const erro = grupo ? (u.searchParams.get('x') === '1' ? 4410 : out.length >= 16 ? 4413 : 0) : novo ? (dono ? 4409 : 0) : !dono ? 4404 : out.length >= MAX_APARELHOS ? 4413 : 0;
     if (erro) { srv.accept(); srv.close(erro, 'recusado'); return new Response(null, { status: 101, webSocket: cli }) }
-    this.ctx.acceptWebSocket(srv); srv.serializeAttachment({ p, h: novo });
+    this.ctx.acceptWebSocket(srv); srv.serializeAttachment({ p, h: novo && !grupo, z: !!grupo });
     for (const q of L) if (q.p === p) try { q.w.close(4000, 'trocou') } catch { }
-    this.manda(srv, { t: 'oi', eu: p, l: out.map(q => [q.p, ...(this.d.get(q.p) || [{}, {}])]) });
+    this.manda(srv, { t: 'oi', eu: p, g: grupo || undefined, l: out.map(q => [q.p, ...(this.d.get(q.p) || [{}, {}])]) });
     if (!this.d.has(p)) this.d.set(p, [{}, {}]);
     for (const q of out) this.manda(q.w, { t: 'e', p });
     return new Response(null, { status: 101, webSocket: cli });
@@ -72,6 +85,7 @@ export class Sala extends DurableObject {
     if (f.n < 0 || typeof m !== 'string' || m.length > MAX_MSG) return w.close(4429, 'excesso');
     let c, d; try { [c, d] = JSON.parse(m) } catch { return w.close(4400, 'inválido') }
     if ((c !== 0 && c !== 1) || !d || typeof d !== 'object' || Array.isArray(d)) return w.close(4400, 'inválido');
+    if (a.z) { if (c) return; for (const k in d) if (k !== 'w') delete d[k] }   // aqui só passa o convite técnico
     if (!a.h) { delete d.h; delete d.s }   // só quem criou a sala comanda o jogo
     const q = this.d.get(a.p) || [{}, {}]; q[c] = d; this.d.set(a.p, q);
     const s = JSON.stringify({ t: 'p', p: a.p, c, d });
