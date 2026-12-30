@@ -1,0 +1,13 @@
+{
+  // O nome precisa ser igual ao nome do projeto no painel do Cloudflare
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "super-sports-island",
+  "main": "servidor.js",
+  "compatibility_date": "2026-12-01",
+  "workers_dev": true,
+  "send_metrics": false,
+  "build": { "command": "node jogo.mjs" },
+  "assets": { "directory": "./public" },
+  "durable_objects": { "bindings": [{ "name": "SALA", "class_name": "Sala" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Sala"] }]
+}
